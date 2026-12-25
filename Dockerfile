@@ -15,6 +15,14 @@ RUN go mod download && go mod verify
 # Copy source code
 COPY . .
 
+# DuckDB 1.5.6 undercounts its Parquet details cache about 9 times, so its limit never works:
+# rebuild two objects of the library with the fix (see scripts/duckdbpatch/apply.sh).
+ADD --checksum=sha256:1fadcbe9e69e1470f9093b6bcde08daf477d729c449e59a807f45c346622099b \
+    https://codeload.github.com/duckdb/duckdb/tar.gz/refs/tags/v1.5.6 /tmp/duckdb-src.tgz
+RUN scripts/duckdbpatch/apply.sh /tmp/duckdb-src.tgz \
+        "$(go list -f '{{.Dir}}' "github.com/duckdb/duckdb-go-bindings/lib/linux-$(go env GOARCH)")" \
+    && rm /tmp/duckdb-src.tgz
+
 # Build. FIPS=1 selects the arc-fips variant: same source/commit/version,
 # compiled with the fips build tag against the CMVP-certified Go Cryptographic
 # Module (GOFIPS140=v1.0.0) and baking in GODEBUG=fips140=only. The binary is

@@ -1,0 +1,46 @@
+--- a/extension/parquet/parquet_file_metadata_cache.cpp
++++ b/extension/parquet/parquet_file_metadata_cache.cpp
+@@ -23,6 +23,16 @@
+ 	return ObjectType();
+ }
+ 
++// What one heap block of `size` bytes takes from the allocator (8-byte header, 16-byte steps).
++static idx_t HeapBytes(idx_t size) {
++	return size == 0 ? 0 : (size + 8 + 15) / 16 * 16;
++}
++
++// Short strings live inside the string object and need no heap block.
++static idx_t HeapBytes(const string &value) {
++	return value.capacity() < sizeof(string) / 2 ? 0 : HeapBytes(value.capacity() + 1);
++}
++
+ optional_idx ParquetFileMetadataCache::GetEstimatedCacheMemory() const {
+ 	// Base memory consumption
+ 	idx_t memory = sizeof(*this);
+@@ -31,8 +41,24 @@
+ 		const auto num_cols = metadata->schema.size();
+ 		memory += sizeof(duckdb_parquet::FileMetaData);
+ 		memory += num_cols * sizeof(duckdb_parquet::SchemaElement);
+-		memory += metadata->row_groups.size() * sizeof(duckdb_parquet::RowGroup) +
+-		          num_cols * sizeof(duckdb_parquet::ColumnChunk);
++		// Arc fix: upstream 1.5.6 counts the column chunks of ONE row group, so a file with 93 row groups
++		// and 256 columns counted 9 times less than it holds and the cache never reached its limit.
++		memory += HeapBytes(metadata->row_groups.capacity() * sizeof(duckdb_parquet::RowGroup));
++		for (const auto &row_group : metadata->row_groups) {
++			memory += HeapBytes(row_group.columns.capacity() * sizeof(duckdb_parquet::ColumnChunk));
++			for (const auto &column : row_group.columns) {
++				const auto &meta = column.meta_data;
++				memory += HeapBytes(meta.encodings.capacity() * sizeof(meta.encodings[0]));
++				memory += HeapBytes(meta.encoding_stats.capacity() * sizeof(meta.encoding_stats[0]));
++				memory += HeapBytes(meta.path_in_schema.capacity() * sizeof(string));
++				for (const auto &name : meta.path_in_schema) {
++					memory += HeapBytes(name);
++				}
++				const auto &stats = meta.statistics;
++				memory += HeapBytes(stats.min) + HeapBytes(stats.max) + HeapBytes(stats.min_value) +
++				          HeapBytes(stats.max_value);
++			}
++		}
+ 	}
+ 	if (geo_metadata) {
+ 		memory +=

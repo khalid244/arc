@@ -1,0 +1,30 @@
+--- a/src/storage/buffer/buffer_pool.cpp
++++ b/src/storage/buffer/buffer_pool.cpp
+@@ -352,15 +352,23 @@
+ 
+ BufferPool::EvictionResult BufferPool::EvictBlocks(MemoryTag tag, idx_t extra_memory, idx_t memory_limit,
+                                                    unique_ptr<FileBuffer> *buffer) {
+-	for (auto &queue : queues) {
+-		auto block_result = EvictBlocksInternal(*queue, tag, extra_memory, memory_limit, buffer);
++	for (idx_t queue_idx = 0; queue_idx < queues.size(); queue_idx++) {
++		if (queue_idx == eviction_queue_sizes[0]) {
++			// Arc fix: the queues from here on hold query data, which has to be written to disk. Drop the object
++			// cache (Parquet file details, quick to read again) first. Upstream tries it last, so a big query filled
++			// the temp folder and failed while the cache still held gigabytes.
++			auto object_result = EvictObjectCacheEntries(tag, extra_memory, memory_limit);
++			if (object_result.success) {
++				return object_result;
++			}
++		}
++		auto block_result = EvictBlocksInternal(*queues[queue_idx], tag, extra_memory, memory_limit, buffer);
+ 		if (block_result.success) {
+ 			return block_result;
+ 		}
+ 	}
+ 
+-	// Evict object cache, which is usually used to cache metadata and configs, when flushing buffer blocks alone is not
+-	// enough to limit overall memory consumption.
++	// Another thread may have filled the object cache since: try it once more before giving up.
+ 	return EvictObjectCacheEntries(tag, extra_memory, memory_limit);
+ }
+ 
