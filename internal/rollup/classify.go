@@ -410,7 +410,8 @@ func (p TableProfile) PerDimSpec(dim string) CubeSpec {
 
 // targetedSpec builds an operator-declared cube over an explicit dim set (+ optional
 // COUNT(DISTINCT) sketch columns) declared in [[rollup.cube]]. Returns ok=false (so the
-// caller warns and skips) when the dim set is empty, a dim is not a profiled dimension,
+// caller warns and skips) when the dim set is empty, a dim is not a profiled dimension
+// (a column with no value in the sample counts as one, see unsampled),
 // or a distinct column is unknown — a config typo can't produce a broken cube.
 func (p TableProfile) targetedSpec(dims, distinct []string) (CubeSpec, bool) {
 	if len(dims) == 0 {
@@ -420,7 +421,7 @@ func (p TableProfile) targetedSpec(dims, distinct []string) (CubeSpec, bool) {
 		if !cubeDimPathSafe(d) {
 			return CubeSpec{}, false
 		}
-		if _, ok := p.DimCard[d]; !ok {
+		if _, ok := p.DimCard[d]; !ok && !p.unsampled(d) {
 			return CubeSpec{}, false
 		}
 	}
@@ -436,6 +437,30 @@ func (p TableProfile) targetedSpec(dims, distinct []string) (CubeSpec, bool) {
 		aggs = append(aggs, Aggregate{Kind: AggCountDistinct, Col: d})
 	}
 	return CubeSpec{Source: p.Source, Grain: p.Grain, Dims: sorted, Aggs: aggs, ColTypes: p.colTypesFor(sorted, aggs)}, true
+}
+
+// unsampled reports whether col exists on the table but had no value in the profile
+// sample. The sample is the table's first rows (SampleRows, oldest files first), so a
+// column added to a table that already holds more rows than that always looks empty,
+// however long one waits. An operator who names it in [[rollup.cube]] vouches for its
+// cardinality. Continuous types stay out: they are measures.
+func (p TableProfile) unsampled(col string) bool {
+	typ, ok := p.Types[strings.ToLower(col)]
+	if !ok || isContinuousType(typ) {
+		return false
+	}
+	// Any case: "User_ID" must not pass as unsampled when user_id was profiled.
+	for d := range p.DimCard {
+		if strings.EqualFold(d, col) {
+			return false
+		}
+	}
+	for _, c := range append(append([]string(nil), p.SketchCols...), p.Metrics...) {
+		if strings.EqualFold(c, col) {
+			return false
+		}
+	}
+	return true
 }
 
 // knownColumn reports whether col was profiled on this table — as a dimension, a

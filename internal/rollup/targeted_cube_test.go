@@ -3,6 +3,7 @@ package rollup
 import (
 	"bytes"
 	"io"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -167,4 +168,81 @@ func cubeDims(specs []CubeSpec) [][]string {
 		out = append(out, s.Dims)
 	}
 	return out
+}
+
+// TestTargetedCubeOnColumnAddedLater pins that a declared cube is built when its column
+// was added to a table that already holds more rows than the profile sample. The sample
+// is the oldest rows, so the column has no value there; superwall.events.platform (2026-12)
+// was skipped for that. Days before the column hold NULL, later days hold the values.
+func TestTargetedCubeOnColumnAddedLater(t *testing.T) {
+	db := openLocalDuck(t)
+	defer db.Close()
+	root := t.TempDir()
+	m := driftManager(t, db, root, newFakeStorage())
+	m.cfg.TargetedCubes = []TargetedCube{{Source: "default.events", Dims: []string{"event", "platform"}}}
+	m.targetedBailed = map[string]bool{}
+
+	writeSourceDay(t, db, root, "2026/12/01", `SELECT TIMESTAMPTZ '2026-12-01 01:00:00' + INTERVAL (i % 600) SECOND AS "time", 'on' AS event, 'u' || i AS user_id FROM range(5000) r(i)`)
+	writeSourceDay(t, db, root, "2026/12/02", `SELECT TIMESTAMPTZ '2026-12-02 01:00:00' + INTERVAL (i % 600) SECOND AS "time", 'on' AS event, 'u' || i AS user_id, CASE WHEN i % 5 = 0 THEN 'android' ELSE 'ios' END AS platform FROM range(5000) r(i)`)
+
+	cc := m.cfg.classifyConfig()
+	cc.SampleRows = 1000 // ends inside the first day, as 5M rows does on prod
+	p, err := ProfileTable(db, "default.events", "time", "hour", m.recentSampleGlob("default.events"), cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.DimCard["platform"]; ok {
+		t.Fatal("test setup: the sample must not reach a platform value")
+	}
+	m.profiles["default.events"] = p
+	specs, err := m.planSpecs("default.events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"event", "platform"}
+	if !hasCubeWithDims(specs, want) {
+		t.Fatalf("declared cube missing from plan; cube dims = %v", cubeDims(specs))
+	}
+	if hasCubeWithDims(specs, []string{"platform"}) {
+		t.Fatal("an unsampled column must not get an automatic cube")
+	}
+	for _, s := range specs {
+		if !reflect.DeepEqual(s.Dims, want) {
+			continue
+		}
+		for day, wantRows := range map[string]string{"2026/12/01": "NULL:5000", "2026/12/02": "android:1000,ios:4000"} {
+			date := strings.ReplaceAll(day, "/", "-")
+			dest := filepath.Join(t.TempDir(), "cube.parquet")
+			if _, err := BuildDay(db, s, "'"+filepath.Join(root, "default/events", day, "*.parquet")+"'", "time", date, dest); err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			q := `SELECT string_agg(p || ':' || n, ',' ORDER BY p) FROM (SELECT coalesce(platform, 'NULL') AS p, CAST(sum(_cnt) AS BIGINT) AS n FROM read_parquet('` + dest + `') GROUP BY 1)`
+			if err := db.QueryRow(q).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != wantRows {
+				t.Fatalf("%s: rows = %q, want %q", day, got, wantRows)
+			}
+		}
+	}
+}
+
+// TestTargetedSpecUnsampledStaysStrict: an all-NULL DOUBLE is a measure, not a dim, and a
+// profiled column is never "unsampled".
+func TestTargetedSpecUnsampledStaysStrict(t *testing.T) {
+	p := TableProfile{Source: "a.b", Grain: "hour", DimCard: map[string]int{"event": 2},
+		SketchCols: []string{"user_id"},
+		Types:      map[string]string{"event": "VARCHAR", "price": "DOUBLE", "platform": "VARCHAR", "user_id": "VARCHAR"}}
+	if _, ok := p.targetedSpec([]string{"event", "price"}, nil); ok {
+		t.Fatal("expected ok=false for an unsampled DOUBLE")
+	}
+	if _, ok := p.targetedSpec([]string{"event", "platform"}, nil); !ok {
+		t.Fatal("expected ok=true for an unsampled VARCHAR")
+	}
+	for _, d := range []string{"user_id", "User_ID"} { // high-cardinality, whatever the case
+		if _, ok := p.targetedSpec([]string{"event", d}, nil); ok {
+			t.Fatalf("expected ok=false for sketch column %q as a dim", d)
+		}
+	}
 }
