@@ -257,7 +257,8 @@ func (r *Router) serveShapeTail(shape QueryShape, bestEffort bool, tail *TailPla
 	plan, ok := shape.mergeReadPlan(*spec, cubeExpr, r.sourceGlobFn(shape.Source), exclude, wm)
 	// The cube-only answer keeps the head patch, so it needs the head's
 	// listing, and the compaction exclusion whenever it reads a head.
-	if tail != nil && plan.noTail != "" && !plan.headFailed && (excludeErr == nil || !plan.head) {
+	if tail != nil && plan.noTail != "" && !plan.headFailed && (excludeErr == nil || !plan.head) &&
+		tailMayBeSkipped(shape.Grain != "", lo, hi, plan.tailLo) {
 		*tail = TailPlan{CubeOnlySQL: plan.noTail, Lo: plan.tailLo, Hi: plan.tailHi}
 	}
 	if plan.headFailed || plan.tailFailed {

@@ -135,3 +135,41 @@ func TestRouteTailUnreadableManifests(t *testing.T) {
 		t.Fatalf("with a head patch: served=%v tail=%+v, want declined without a cube-only answer", d.Served, d.Tail)
 	}
 }
+
+// What an answer may leave out: up to half of a chart over time, up to a sixth
+// of a total. Beyond that a tail-fallback request waits for its tail.
+func TestTailMayBeSkipped(t *testing.T) {
+	now := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	today := now.Truncate(24 * time.Hour)
+	cases := []struct {
+		name         string
+		overTime     bool
+		days, behind time.Duration // range; how much older than today's start the tail is
+		want         bool
+	}{
+		{"7-day total", false, 7, 0, true},
+		{"30-day total", false, 30, 0, true},
+		{"3-day total", false, 3, 0, false},
+		{"24-hour total", false, 1, 0, false},
+		{"7-day total, yesterday not built yet", false, 7, 24 * time.Hour, false},
+		{"2-day chart", true, 2, 0, true},
+		{"24-hour chart", true, 1, 0, false},
+		{"7-day chart, yesterday not built yet", true, 7, 24 * time.Hour, true},
+	}
+	for _, c := range cases {
+		if got := tailMayBeSkipped(c.overTime, now.Add(-c.days*24*time.Hour), now, today.Add(-c.behind)); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestRouteTailKeepsAShortTotalWhole(t *testing.T) {
+	f := tailFixture(t) // the tail is a quarter of the range
+	total := "SELECT count(*) AS n FROM events WHERE time >= '2026-06-01 00:00:00+00' AND time < '2026-06-03 00:00:00+00'"
+	if d := f.r.RouteTail(total, ""); !d.Served || d.Tail != nil {
+		t.Fatalf("total: served=%v tail=%+v, want the merge without a cube-only answer", d.Served, d.Tail)
+	}
+	if d := f.r.RouteTail(sprintfWhere(tailSel, "2026-06-01 00:00:00+00", "2026-06-03 00:00:00+00"), ""); d.Tail == nil {
+		t.Fatal("chart over time: want a cube-only answer")
+	}
+}

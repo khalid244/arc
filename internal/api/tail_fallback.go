@@ -35,7 +35,9 @@ import (
 //
 //	X-Arc-Partial: tail-missing; from=<RFC3339 UTC>; to=<RFC3339 UTC>
 //
-// naming the window [from, to) that answer is missing. A merge stuck in a
+// naming the window [from, to) that answer is missing. A query whose tail is
+// too much of its range (over half of a chart over time, over a sixth of a
+// total) has no cube-only answer and waits for its tail. A merge stuck in a
 // storage request the store never answers is left running one second past
 // the deadline; once query.tail_abandoned_max of them are still running, new
 // requests skip the merge and are answered cube-only at once (runMerge,
@@ -288,6 +290,14 @@ func (t *tailFallback) partialValue() string {
 	return "tail-missing; from=" + t.from.UTC().Format(time.RFC3339Nano) + "; to=" + t.to.UTC().Format(time.RFC3339Nano)
 }
 
+// setMerged replaces the merge's statement (fillMergeDrift), so the next run
+// is still the merge: the same deadline and failure handling. t may be nil.
+func (t *tailFallback) setMerged(sql string) {
+	if t != nil && t.mergedSQL != "" {
+		t.mergedSQL = sql
+	}
+}
+
 // pending reports whether the merge failed and only the cube-only answer is
 // left to try. The source fallback stays out of its way meanwhile: it would
 // re-read the failing tail and the rest of the window from source.
@@ -480,7 +490,17 @@ func (h *QueryHandler) degradeTail(c *fiber.Ctx, ctx context.Context, rollup *ro
 	t := rollup.tail
 	if err != nil && t.pending() && ctx.Err() == nil {
 		t.tried = true
-		if cubeErr := run(t.cubeOnlySQL); cubeErr != nil {
+		cubeErr := run(t.cubeOnlySQL)
+		// The head patch reads raw files too, and a merge stopped at its deadline
+		// may not have got as far as reporting a missing column (fillMergeDrift).
+		if _, isMiss := missingColumnFromError(cubeErr); isMiss {
+			var cols []string
+			_, cols, cubeErr = runFilledMerge(ctx, t.cubeOnlySQL, cubeErr, func(q string) { t.cubeOnlySQL = q }, run)
+			if cubeErr == nil {
+				c.Set("X-Arc-Drift-Fill", strings.Join(cols, ","))
+			}
+		}
+		if cubeErr != nil {
 			if shouldSourceFallback(cubeErr, t.cubeOnlySQL, rollup.sourceFallback(ctx, cubeErr), ctx.Err()) {
 				h.logger.Warn().Err(cubeErr).AnErr("tail_error", err).
 					Msg(logPrefix + ": rollup fresh tail failed and the cube-only answer failed recoverably (stale cube pointer or empty source partition); falling back to source scan")

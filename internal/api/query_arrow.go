@@ -698,6 +698,9 @@ func (h *QueryHandler) executeQueryArrow(c *fiber.Ctx) error {
 		return err
 	}
 	runArrow(convertedSQL)
+	// A cube column that the merge's raw files lack: read as NULL there, so the
+	// query stays on its cube (fillMergeDrift).
+	convertedSQL, err = h.fillMergeDrift(c, ctx, convertedSQL, rollup, err, runArrow, "Arrow")
 	// Rollup-served query (fork) that failed recoverably → fall back to the
 	// source scan. A rollup is only an optimization: a stale cube pointer
 	// (deleted/never-written cube object) OR a merge-on-read source partition

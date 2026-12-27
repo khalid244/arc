@@ -31,13 +31,15 @@ var (
 // fresh tail of an AUTO merge fails or passes its deadline, a request that
 // opted in gets the cube part with X-Arc-Partial naming the missing window.
 
-const tailQ = "SELECT count(*) AS n FROM events WHERE time >= '2026-06-01T00:00:00Z' AND time < '2026-06-04T00:00:00Z'"
+const tailQ = "SELECT count(*) AS n FROM events WHERE time >= '2026-06-01T00:00:00Z' AND time < '2026-06-02T04:00:00Z'"
 
-// newTailEnv's cube covers 2026-06-01; the tail is [2026-06-02, 2026-06-04).
+// newTailEnv's cube covers 2026-06-01; the tail is [2026-06-02 00:00, 04:00),
+// a seventh of the range (a total may miss up to a sixth, rollup's
+// tailMayBeSkipped).
 const (
 	tailCubeOnly = 1440
-	tailComplete = 3480
-	tailPartial  = "tail-missing; from=2026-06-02T00:00:00Z; to=2026-06-04T00:00:00Z"
+	tailComplete = 1680
+	tailPartial  = "tail-missing; from=2026-06-02T00:00:00Z; to=2026-06-02T04:00:00Z"
 )
 
 var cubeOnlyHeaders = map[string]string{tailFallbackHeader: "cube-only"}
@@ -46,7 +48,7 @@ var cubeOnlyHeaders = map[string]string{tailFallbackHeader: "cube-only"}
 // read of the tail fails (as a storage read error would).
 func breakTail(t *testing.T, e *forkQueryEnv) {
 	t.Helper()
-	p := filepath.Join(e.dataDir, "default/events/2026/06/03/05/broken.parquet")
+	p := filepath.Join(e.dataDir, "default/events/2026/06/02/01/broken.parquet")
 	if err := os.WriteFile(p, []byte("not a parquet file"), 0o644); err != nil {
 		t.Fatal(err)
 	}

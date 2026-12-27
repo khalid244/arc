@@ -32,7 +32,8 @@ func withTail(d Decision, tail *TailPlan) Decision {
 // be planned (the tail's existence listing failed, or the compaction
 // manifests could not be read and the cube-only answer reads no source): the
 // caller may then answer Tail.CubeOnlySQL, labelled as missing [Lo, Hi).
-// Nil when the query has no tail (fully sealed) or the cube-only answer
+// Nil when the query has no tail (fully sealed), when the tail is too much of
+// the range to leave out (tailMayBeSkipped) or when the cube-only answer
 // itself needs a source read that could not be planned.
 func (r *Router) RouteTail(sql, headerDB string) Decision {
 	return r.routeTail(sql, headerDB, true, false, true)
@@ -60,4 +61,17 @@ func (m *Manager) RouteTailHTTP(sql, headerDB string) (rewritten string, served 
 		return "", false, "", "", time.Time{}, time.Time{}
 	}
 	return r.RouteTailHTTP(sql, headerDB)
+}
+
+// tailMayBeSkipped reports whether an answer that ends at tailLo is an
+// acceptable stand-in for [lo, hi). A chart over time shows where it stops, so
+// it may miss up to half of its range. A total does not show it: it only reads
+// low, so it may miss a sixth (a 7-day total without today), and a 24-hour
+// total waits for its tail as if the client had not asked for the fallback.
+func tailMayBeSkipped(overTime bool, lo, hi, tailLo time.Time) bool {
+	share := time.Duration(6)
+	if overTime {
+		share = 2
+	}
+	return share*hi.Sub(tailLo) <= hi.Sub(lo)
 }

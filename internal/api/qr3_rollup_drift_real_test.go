@@ -181,9 +181,9 @@ func sumNumbers(vals []any) float64 {
 // TestRollupSchemaDriftRealCubeKeepsFreshTail_QR3 is the reviewer's case end
 // to end: the AUTO merge's fresh-tail branch reads only today's files, which
 // lack the cube dimension, so DuckDB fails to bind. The cube-only answer the
-// fork used to retry with is 2,880 (sealed days only); the complete answer,
-// read from source with the absent column as NULL, is 3,480. Both the JSON and
-// the Arrow IPC endpoint must return 3,480.
+// fork used to retry with is 2,880 (sealed days only); the complete answer, the
+// merge with the absent column read as NULL in its raw branch (fillMergeDrift),
+// is 3,480. Both the JSON and the Arrow IPC endpoint must return 3,480.
 func TestRollupSchemaDriftRealCubeKeepsFreshTail_QR3(t *testing.T) {
 	e := newQR3Env(t)
 	const lo, hi = "2026-06-01T00:00:00Z", "2026-06-04T00:00:00Z"
@@ -223,8 +223,8 @@ func TestRollupSchemaDriftRealCubeKeepsFreshTail_QR3(t *testing.T) {
 	if len(out.Data) != 1 || out.Data[0][0] != float64(3480) {
 		t.Fatalf("JSON total: want 3480 (2880 sealed + 600 fresh), got %s", out.raw)
 	}
-	if hdr["X-Arc-Rollup-Fallback"] != "source" {
-		t.Fatalf("JSON total: X-Arc-Rollup-Fallback = %q, want source", hdr["X-Arc-Rollup-Fallback"])
+	if hdr["X-Arc-Rollup-Fallback"] != "" || hdr["X-Arc-Drift-Fill"] != "site" {
+		t.Fatalf("JSON total: fallback=%q drift-fill=%q, want the cube with site filled", hdr["X-Arc-Rollup-Fallback"], hdr["X-Arc-Drift-Fill"])
 	}
 	status, out, _ = e.post("/api/v1/query", bySite, nil)
 	if status != fiber.StatusOK {
@@ -252,8 +252,8 @@ func TestRollupSchemaDriftRealCubeKeepsFreshTail_QR3(t *testing.T) {
 	if n := sumNumbers(cols["n"]); n != 3480 || len(cols["n"]) != 1 {
 		t.Fatalf("Arrow total: want one row of 3480, got %v", cols["n"])
 	}
-	if ahdr["X-Arc-Rollup-Fallback"] != "source" {
-		t.Fatalf("Arrow total: X-Arc-Rollup-Fallback = %q, want source", ahdr["X-Arc-Rollup-Fallback"])
+	if ahdr["X-Arc-Rollup-Fallback"] != "" || ahdr["X-Arc-Drift-Fill"] != "site" {
+		t.Fatalf("Arrow total: fallback=%q drift-fill=%q, want the cube with site filled", ahdr["X-Arc-Rollup-Fallback"], ahdr["X-Arc-Drift-Fill"])
 	}
 	status, cols, _, raw = e.postArrow(bySite)
 	if status != fiber.StatusOK {
@@ -277,9 +277,9 @@ func TestRollupSchemaDriftRealCubeKeepsFreshTail_QR3(t *testing.T) {
 }
 
 // TestRollupSchemaDriftSourceAlsoMissingColumn_QR3: the cube dimension is
-// absent from EVERY source file in the window, so the source fallback binds
-// no better than the merge did. It must then be NULL-filled (the source drift
-// fill), still complete: 3,480 rows in one NULL group, on both endpoints.
+// absent from EVERY source file in the window. The merge's raw branch reads it
+// as NULL (fillMergeDrift), still complete: 3,480 rows in one NULL group, on
+// both endpoints.
 func TestRollupSchemaDriftSourceAlsoMissingColumn_QR3(t *testing.T) {
 	e := newQR3Env(t)
 	q := "SELECT plan, count(*) AS n FROM events WHERE time >= '2026-06-01T00:00:00Z' AND time < '2026-06-04T00:00:00Z' GROUP BY plan"
@@ -294,8 +294,8 @@ func TestRollupSchemaDriftSourceAlsoMissingColumn_QR3(t *testing.T) {
 	if len(out.Data) != 1 || out.Data[0][0] != nil || out.Data[0][1] != float64(3480) {
 		t.Fatalf("JSON: want one NULL-plan group of 3480, got %s", out.raw)
 	}
-	if hdr["X-Arc-Rollup-Fallback"] != "source" || hdr["X-Arc-Drift-Fill"] != "plan" {
-		t.Fatalf("JSON: fallback=%q drift-fill=%q, want source / plan", hdr["X-Arc-Rollup-Fallback"], hdr["X-Arc-Drift-Fill"])
+	if hdr["X-Arc-Rollup-Fallback"] != "" || hdr["X-Arc-Drift-Fill"] != "plan" {
+		t.Fatalf("JSON: fallback=%q drift-fill=%q, want no fallback / plan", hdr["X-Arc-Rollup-Fallback"], hdr["X-Arc-Drift-Fill"])
 	}
 
 	status, cols, ahdr, raw := e.postArrow(q)
@@ -305,7 +305,7 @@ func TestRollupSchemaDriftSourceAlsoMissingColumn_QR3(t *testing.T) {
 	if len(cols["n"]) != 1 || cols["n"][0] != float64(3480) || cols["plan"][0] != nil {
 		t.Fatalf("Arrow: want one NULL-plan group of 3480, got %v", cols)
 	}
-	if ahdr["X-Arc-Rollup-Fallback"] != "source" || ahdr["X-Arc-Drift-Fill"] != "plan" {
-		t.Fatalf("Arrow: fallback=%q drift-fill=%q, want source / plan", ahdr["X-Arc-Rollup-Fallback"], ahdr["X-Arc-Drift-Fill"])
+	if ahdr["X-Arc-Rollup-Fallback"] != "" || ahdr["X-Arc-Drift-Fill"] != "plan" {
+		t.Fatalf("Arrow: fallback=%q drift-fill=%q, want no fallback / plan", ahdr["X-Arc-Rollup-Fallback"], ahdr["X-Arc-Drift-Fill"])
 	}
 }

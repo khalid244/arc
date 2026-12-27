@@ -80,6 +80,9 @@ func executeArrowJSONQuery(
 	// files) must degrade to a correct (slower) source query — never a 500 or a
 	// silently-empty dashboard. See shouldSourceFallback.
 	rollup := rollupExecFrom(ctx)
+	// A cube column that the merge's raw files lack: read as NULL there, so the
+	// query stays on its cube (fillMergeDrift).
+	convertedSQL, err = h.fillMergeDrift(c, ctx, convertedSQL, rollup, err, runArrow, "Arrow JSON")
 	// A fresh-tail raw file deleted by compaction mid-query: re-run the same
 	// merged query once with that partition re-listed, before any fallback.
 	err = h.retryMissingRawTailFile(c, ctx, convertedSQL, rollup, err, runArrow, "Arrow JSON")

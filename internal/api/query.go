@@ -3335,8 +3335,9 @@ func driftFillColumns(missing map[string]bool) []string {
 //
 //   - Pure-source query: retried with the absent column(s) synthesized as NULL
 //     (driftFillQuery).
-//   - AUTO rollup-served query: retried from SOURCE (sourceFallbackSQL), and
-//     NULL-filled only if the source read misses the column too. It used to be
+//   - AUTO rollup-served query (one fillMergeDrift could not keep on its cube):
+//     retried from SOURCE (sourceFallbackSQL), and NULL-filled only if the
+//     source read misses the column too. It used to be
 //     retried cube-only, but the cube holds only sealed days, so every row after
 //     its coverage (today's fresh tail) was silently dropped behind a 200
 //     (QR-3). The source result is complete.
@@ -3439,6 +3440,97 @@ func driftFillQuery(sourceSQL string, firstErr error, ctxLive func() bool, run f
 		}
 	}
 	return err, driftFillColumns(missing)
+}
+
+// fillMergeDrift keeps an AUTO rollup merge on its cube when its bind failed
+// because a column of the cube is missing from the merge's raw files.
+//
+// The raw branches of a merge (the partial first bucket and the fresh tail)
+// select every dimension of the cube, whether or not the query uses it. A
+// column that is no longer written is in no raw file of today, so without this
+// every query on the cube fails to bind and is answered by a full source scan
+// (retryOnSchemaDrift). Here the raw branches read the column as NULL, which is
+// also what the builder stores for a day without it, and the merge runs again:
+// cube rows and raw rows, nothing dropped. A raw file that does have the column
+// keeps its values (see fillMergeSource).
+//
+// It returns the statement and the error the caller goes on with. When the
+// filled merge fails in a way a merge can fail anyway (a deleted raw file, a
+// stale cube pointer, an emptied partition, the tail deadline), those are the
+// filled merge's, and the steps after this one handle them. After any other
+// failure they are the original ones, so the query takes the source fallback
+// it took before.
+func (h *QueryHandler) fillMergeDrift(c *fiber.Ctx, ctx context.Context, convertedSQL string, rollup *rollupExec, err error, run func(string) error, logPrefix string) (string, error) {
+	// transform is nil in rollup-only mode, which reads no source.
+	if _, isMiss := missingColumnFromError(err); !isMiss || rollup == nil || rollup.transform == nil || ctx.Err() != nil {
+		return convertedSQL, err
+	}
+	firstErr := err
+	filled, cols, err := runFilledMerge(ctx, convertedSQL, err, rollup.tail.setMerged, run)
+	switch {
+	case err == nil:
+		h.logger.Info().Strs("columns", cols).
+			Msg(logPrefix + ": rollup merge: column(s) missing from the raw files read as NULL")
+		c.Set("X-Arc-Drift-Fill", strings.Join(cols, ","))
+		return filled, nil
+	case rollup.tail.pending(), ctx.Err() != nil, missingRawSourceObject(err) != "", isStaleCubeFileError(err), isNoFilesFoundError(err):
+		return filled, err
+	}
+	h.logger.Warn().Err(err).Strs("columns", cols).
+		Msg(logPrefix + ": rollup merge failed with the missing column(s) read as NULL")
+	rollup.tail.setMerged(convertedSQL)
+	return convertedSQL, firstErr
+}
+
+// runFilledMerge runs a merge statement whose bind failed with err again, its
+// raw branches reading the missing column as NULL (fillMergeSource), one more
+// column per run until it binds or fails another way. before is called with
+// each statement ahead of its run. It returns the last statement, the filled
+// columns and the last error; base, no columns and err when there is no raw
+// branch to fill.
+func runFilledMerge(ctx context.Context, base string, err error, before func(string), run func(string) error) (string, []string, error) {
+	filled, missing := base, map[string]bool{}
+	for len(missing) < maxDriftFillColumns && ctx.Err() == nil {
+		col, ok := missingColumnFromError(err)
+		if !ok || missing[col] {
+			break
+		}
+		missing[col] = true
+		q := fillMergeSource(base, driftFillColumns(missing))
+		if q == base {
+			return base, nil, err
+		}
+		filled = q
+		before(q)
+		err = run(q)
+	}
+	return filled, driftFillColumns(missing), err
+}
+
+// fillMergeSource rewrites the raw read_parquet(<args>) calls of a rollup merge to
+//
+//	(SELECT *, NULL AS "col"... FROM read_parquet(<args>)) _arc_drift_N
+//
+// and leaves the cube's own files (under _arc/) alone. A raw branch whose files
+// do have the column keeps it: DuckDB resolves a name that occurs twice in a
+// subquery to the first one, the file's. The NULL is untyped so that UNION ALL
+// BY NAME gives the column the cube's type.
+func fillMergeSource(sql string, cols []string) string {
+	if len(cols) == 0 {
+		return sql
+	}
+	var add strings.Builder
+	for _, c := range cols {
+		add.WriteString(`, NULL AS "`)
+		add.WriteString(strings.ReplaceAll(c, `"`, `""`))
+		add.WriteString(`"`)
+	}
+	return sqlutil.WrapReadParquetCalls(sql, func(call string, n int) string {
+		if strings.Contains(call, "/_arc/") {
+			return call
+		}
+		return fmt.Sprintf("(SELECT *%s FROM %s) _arc_drift_%d", add.String(), call, n)
+	})
 }
 
 // wrapReadParquetWithNullCols rewrites every read_parquet(<args>) call in sql to
