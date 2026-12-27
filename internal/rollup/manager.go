@@ -100,6 +100,9 @@ type Manager struct {
 	// cleanly. Touched only by the runRouteOnly goroutine (and NewManager).
 	lastGeneration  string
 	lastCleanReload time.Time
+
+	warmRead func(ctx context.Context, sql string) (int64, error) // SetWarmReader; nil = no warming
+	warm     warmQueue
 }
 
 // Storage is the subset of arc's storage backend the Manager needs (manifest
@@ -311,7 +314,11 @@ func (m *Manager) RouteHTTP(sql, headerDB string) (rewritten string, served bool
 	if r == nil {
 		return "", false, "no_router"
 	}
-	return r.RouteHTTP(sql, headerDB)
+	rewritten, served, cube = r.RouteHTTP(sql, headerDB)
+	if served {
+		m.noteServed(cube, time.Now())
+	}
+	return rewritten, served, cube
 }
 
 // RouteOnlyHTTP forwards the best-effort cube-only decision (X-Arc-Rollup-Only)
@@ -323,7 +330,11 @@ func (m *Manager) RouteOnlyHTTP(sql, headerDB string) (rewritten string, served 
 	if r == nil {
 		return "", false, "no_router"
 	}
-	return r.RouteOnlyHTTP(sql, headerDB)
+	rewritten, served, cube = r.RouteOnlyHTTP(sql, headerDB)
+	if served {
+		m.noteServed(cube, time.Now())
+	}
+	return rewritten, served, cube
 }
 
 // ExplainHTTP forwards a non-executing rollup-support check to the live router.
@@ -397,6 +408,10 @@ func (m *Manager) runRouteOnly(ctx context.Context) {
 	refresh := m.cfg.routerRefresh()
 	m.log.Info().Dur("refresh", refresh).Dur("full_reload", m.cfg.ForwardTick).Msg("Rollup router started (builder disabled on this pod)")
 	// NewManager already did the initial load (and recorded the generation).
+	if m.warming() {
+		m.queueNewCubeFiles(time.Now())
+		go m.runWarmer(ctx)
+	}
 	t := time.NewTicker(refresh)
 	defer t.Stop()
 	w := time.NewTicker(m.cfg.ForwardTick)
@@ -434,7 +449,11 @@ func (m *Manager) routeOnlyRefresh(ctx context.Context, now time.Time) {
 	if !changed && now.Sub(m.lastCleanReload) < m.cfg.ForwardTick-m.cfg.routerRefresh()/2 {
 		return
 	}
-	if !m.reloadRouter(ctx) {
+	clean := m.reloadRouter(ctx)
+	if m.warming() {
+		m.queueNewCubeFiles(now) // one unreadable manifest must not keep the other cubes cold
+	}
+	if !clean {
 		m.lastGeneration = ""
 		return
 	}

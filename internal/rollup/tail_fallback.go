@@ -60,7 +60,11 @@ func (m *Manager) RouteTailHTTP(sql, headerDB string) (rewritten string, served 
 	if r == nil {
 		return "", false, "", "", time.Time{}, time.Time{}
 	}
-	return r.RouteTailHTTP(sql, headerDB)
+	rewritten, served, cube, cubeOnly, tailLo, tailHi = r.RouteTailHTTP(sql, headerDB)
+	if served || cubeOnly != "" {
+		m.noteServed(cube, time.Now())
+	}
+	return rewritten, served, cube, cubeOnly, tailLo, tailHi
 }
 
 // tailMayBeSkipped reports whether an answer that ends at tailLo is an

@@ -3946,6 +3946,7 @@ func main() {
 			RebuildDays:         cfg.Rollup.RebuildDays,
 			FreshDays:           cfg.Rollup.FreshDays,
 			RouterRefresh:       time.Duration(cfg.Rollup.RouterRefreshSeconds) * time.Second,
+			WarmNewFiles:        cfg.Rollup.WarmNewFiles,
 			TieredStorage:       cfg.TieredStorage.Enabled,
 			RebuildLimits:       cfg.Rollup.RebuildLimits,
 			Databases:           cfg.Rollup.Databases,
@@ -3982,6 +3983,12 @@ func main() {
 			// does, through the query path's own manifest reader and cache (one
 			// manifest LIST + GETs per cache period instead of two).
 			mgr.SetCompactionManifests(queryManifests)
+			// rollup.warm_new_files reads new cube files on the query pool, so they
+			// land in the disk cache the queries read from.
+			mgr.SetWarmReader(func(ctx context.Context, sql string) (n int64, err error) {
+				err = db.DB().QueryRowContext(ctx, sql).Scan(&n)
+				return n, err
+			})
 			acCtx, acCancel := context.WithCancel(context.Background())
 			go mgr.Start(acCtx)
 			// PriorityScheduler (45), like the compaction cron hooks (#854):

@@ -27,6 +27,11 @@ type Config struct {
 	// 10m after losing their manifest entry; a route-only pod reloads at least
 	// every ForwardTick, so its ForwardTick must not exceed the builder's.
 	RouterRefresh time.Duration
+	// WarmNewFiles makes a route-only pod read each new file of the cubes it
+	// answers queries from once in the background, so the first query over a
+	// rebuilt day finds it in the disk cache (warm.go). Needs SetWarmReader.
+	// Default false.
+	WarmNewFiles bool
 	// RebuildLimits caps how often a CHANGED day is rebuilt, by the day's age:
 	// "1d:4h, 7d:24h, 30d:72h" (rebuild_limit.go). Empty = rebuild on every change.
 	RebuildLimits string

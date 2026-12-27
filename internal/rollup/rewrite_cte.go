@@ -24,6 +24,9 @@ import (
 // joins, subqueries at any depth) must be a CTE in scope. Otherwise a bare table
 // name survives into the executed SQL and fails with a Catalog Error.
 
+// cteCubeSuffix marks the cube's name in a Decision that serves a CTE base.
+const cteCubeSuffix = " (cte)"
+
 // tryRewriteCTEBase attempts the rewrite. handled=false means "not this pattern"
 // (caller falls through to source); a handled Decision may still be unserved.
 // headerDB threads the request's database into the base-CTE parse, same as the
@@ -56,12 +59,12 @@ func (r *Router) tryRewriteCTEBase(sql, headerDB string, record, bestEffort bool
 		tailPlan.CubeOnlySQL = head + tailPlan.CubeOnlySQL + tail
 	}
 	if !served {
-		return Decision{Reason: "cte base: " + why, Cube: cube + " (cte)"}, true
+		return Decision{Reason: "cte base: " + why, Cube: cube + cteCubeSuffix}, true
 	}
 	// Splice the cube-read in place of the original base CTE body. head ends with
 	// the opening "(", tail begins with the matching ")".
 	rewritten := head + out + tail
-	return Decision{Served: true, SQL: rewritten, Cube: cube + " (cte)"}, true
+	return Decision{Served: true, SQL: rewritten, Cube: cube + cteCubeSuffix}, true
 }
 
 // foreignRelationOutsideBase parses the whole statement and returns the first

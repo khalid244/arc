@@ -25,6 +25,7 @@ enabled = true                 # master switch (default false)
 # rebuild_days = 2             # check the last N days each pass for changed source files (late data)
 # fresh_days = 2               # build the N newest sealed days as soon as they seal (0 = default 2, negative = off)
 # router_refresh_seconds = 300 # route-only pods poll for new cubes this often (min 60, max forward tick)
+# warm_new_files = false       # route-only pods read the new files of the cubes they answer from once in the background (disk cache)
 # rebuild_limits = ""          # cap how often a CHANGED day is rebuilt, by age, e.g. "1d:4h, 7d:24h, 30d:72h"
 # max_dim_cardinality = 1024   # shared-dim cap
 # max_per_dim_cardinality = 50000  # a dim at/under this gets its own per-dim cube
