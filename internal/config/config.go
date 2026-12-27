@@ -82,6 +82,7 @@ type RollupConfig struct {
 	ExcludeMeasurements  []string     // measurements to skip
 	MaxDimCardinality    int          // shared-dim cardinality cap (default 1024)
 	MaxPerDimCardinality int          // per-dim-cube cardinality cap (default 50000)
+	MinDimQueries        int          // build a per-dim cube only for a column queried at least this often (default 0 = every low-cardinality column)
 	MaxDims              int          // max per-dim cubes per table (default 16)
 	MemoryLimit          string       // DuckDB memory_limit per build (default "2GB")
 	BuildThreads         int          // DuckDB threads per build connection (default 4; set negative => DuckDB host-core default)
@@ -1378,6 +1379,7 @@ func Load() (*Config, error) {
 			ExcludeMeasurements:  v.GetStringSlice("rollup.exclude_measurements"),
 			MaxDimCardinality:    v.GetInt("rollup.max_dim_cardinality"),
 			MaxPerDimCardinality: v.GetInt("rollup.max_per_dim_cardinality"),
+			MinDimQueries:        v.GetInt("rollup.min_dim_queries"),
 			MaxDims:              v.GetInt("rollup.max_dims"),
 			MemoryLimit:          v.GetString("rollup.memory_limit"),
 			BuildThreads:         v.GetInt("rollup.build_threads"),
@@ -2258,6 +2260,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("rollup.rebuild_limits", "") // off: rebuild a changed day on every pass
 	v.SetDefault("rollup.max_dim_cardinality", 1024)
 	v.SetDefault("rollup.max_per_dim_cardinality", 50000)
+	v.SetDefault("rollup.min_dim_queries", 0)
 	v.SetDefault("rollup.max_dims", 16)
 	v.SetDefault("rollup.memory_limit", "2GB")
 	v.SetDefault("rollup.build_threads", 4) // bound threads on throttled containers; set negative for DuckDB host-core default

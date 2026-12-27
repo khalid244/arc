@@ -45,6 +45,10 @@ type Manager struct {
 	// a restart during an outage can neither overwrite the saved workload nor
 	// shrink cube selection.
 	workloadResumePending bool
+	// podCountsPending is set on the builder until the query pods' usage counts
+	// were read in full once: a plan made without them drops cubes that are in use.
+	podCountsPending  bool
+	podCountsDeadline time.Time // plan with what loaded after this, so one unreadable file cannot stop the builder
 
 	// srcPruner is the shared partition pruner the router uses to existence-prune
 	// merge source reads (sourceWindowGlob). Set once at startup; nil = unpruned.
@@ -176,6 +180,7 @@ func NewManager(cfg Config, s3 S3Params, stg Storage, log zerolog.Logger) (*Mana
 	initCtx, cancelInit := context.WithTimeout(context.Background(), initialLoadTimeout)
 	defer cancelInit()
 	m.workloadResumePending = !m.resumeWorkload(initCtx)
+	m.podCountsPending, m.podCountsDeadline = cfg.Builder, time.Now().Add(podCountsMaxWait)
 	if err := db.QueryRow("SELECT library_version FROM pragma_version()").Scan(&m.duckVersion); err != nil {
 		m.duckVersion = "unknown"
 	}
@@ -216,18 +221,46 @@ func (m *Manager) podWorkloadKey() string {
 // actually group by. Discovery reuses the DuckDB glob the scan path already
 // uses (no new Storage method); each file is merged under its key as namespace
 // with replace semantics, so re-merging every tick never double-counts.
-func (m *Manager) mergePodWorkloads(ctx context.Context) {
+//
+// It reports whether the listing worked and every file was read, now or before.
+func (m *Manager) mergePodWorkloads(ctx context.Context) bool {
 	pat := fmt.Sprintf("%s/%s/_workload/*.json", m.rootURI(), m.cfg.StoragePrefix)
-	for _, file := range m.globFiles(pat) {
+	files, err := m.globFilesErr(pat)
+	complete := err == nil
+	for _, file := range files {
 		key := m.keyFromURI(file)
 		b, err := m.stg.Read(ctx, key)
 		if err != nil || len(b) == 0 {
-			continue // transient read failure: last merged snapshot stays in effect
+			// transient read failure: last merged snapshot stays in effect
+			complete = complete && (err == nil || storage.IsNotFound(err) || m.workload.HasNamespace(key))
+			continue
 		}
 		if err := m.workload.MergeNamespaceBytes(key, b); err != nil {
 			m.log.Warn().Str("file", key).Err(err).Msg("Rollup per-pod workload file unparsable; skipped")
 		}
 	}
+	return complete
+}
+
+// podCountsMaxWait is how long the builder waits for usage counts it cannot read.
+const podCountsMaxWait = 4 * time.Hour
+
+// usageCountsReady merges the query pods' usage counts and reports whether cubes
+// may be planned: every count file was read once, or storage kept refusing one
+// for podCountsMaxWait.
+func (m *Manager) usageCountsReady(ctx context.Context) bool {
+	read := m.mergePodWorkloads(ctx)
+	if !m.podCountsPending {
+		return true
+	}
+	if !read {
+		if m.now().Before(m.podCountsDeadline) {
+			return false
+		}
+		m.log.Warn().Dur("waited", podCountsMaxWait).Msg("Rollup planning with incomplete usage counts: some count files still cannot be read")
+	}
+	m.podCountsPending = false
+	return true
 }
 
 // initialLoadTimeout bounds all object-storage reads NewManager does at startup.
@@ -460,7 +493,10 @@ func (m *Manager) tick(ctx context.Context) {
 	}
 	// Pull in what the query replicas observed BEFORE planning: queries land on
 	// route-only pods, so without this merge planSpecs would see zero counts.
-	m.mergePodWorkloads(ctx)
+	if !m.usageCountsReady(ctx) {
+		m.log.Warn().Msg("Rollup tick skipped: the query pods' usage counts are not loaded yet, and planning without them would drop cubes that are in use")
+		return
+	}
 	m.tickBuilt = map[string]bool{}
 	parts, complete := m.scanChecked(ctx)
 	if m.freshDue() {
@@ -709,6 +745,9 @@ func (m *Manager) planSpecs(source string) ([]CubeSpec, error) {
 	}
 	var cands []cand
 	for d, card := range p.DimCard {
+		if queried[d] < m.cfg.MinDimQueries {
+			continue
+		}
 		if card <= m.cfg.MaxDimCard || queried[d] > 0 {
 			cands = append(cands, cand{d, card, queried[d]})
 		}
@@ -1080,6 +1119,13 @@ func (m *Manager) buildExactMonths(ctx context.Context, source string, cubes []*
 				src = m.monthSourceOf(ctx, source, ym, sealed)
 				monthSrc[ym] = src
 			}
+			if src.failed {
+				// Month files are never re-checked: one built from an unverified
+				// listing could hold compacted rows twice for good. Retry next tick.
+				buildFailed[ym] = true
+				n++
+				continue
+			}
 			entry, err := m.buildMonth(cb.spec, ym, src, cols)
 			if err != nil {
 				m.log.Warn().Str("cube", CubeID(cb.spec)).Str("month", ym).Err(err).Msg("Rollup month build failed; retries next tick")
@@ -1135,6 +1181,7 @@ func (m *Manager) buildMonth(spec CubeSpec, ym string, src monthSource, cols map
 
 // monthSource is what a month build reads and the days it claims (Covers).
 type monthSource struct {
+	failed bool     // a day of the month could not be listed: do not build it now
 	covers []string // sealed days of the month, sorted
 	expr   string   // read_parquet source over exactly those days; "" when all are empty
 }
@@ -1154,6 +1201,8 @@ func (m *Manager) monthSourceOf(ctx context.Context, source, ym string, sealed [
 		}
 		src.covers = append(src.covers, d.Format("2006-01-02"))
 		switch ds := m.listDaySource(ctx, source, d); {
+		case ds.failed:
+			return monthSource{failed: true}
 		case ds.empty:
 		case ds.ok:
 			parts = append(parts, strings.TrimSuffix(strings.TrimPrefix(ds.expr, "["), "]"))
@@ -1386,7 +1435,7 @@ func (m *Manager) buildSketchDays(ctx context.Context, source string, cb *cubeBu
 			date := day.Format("2006-01-02")
 			ds := m.listDaySource(ctx, source, day) // the subprocess reads exactly this list
 			r := m.skipDay(cb, date, ds, mode)
-			if r == skipDeferred && m.daysRebuilt[source+"@"+date] {
+			if r == skipDeferred && !ds.failed && m.daysRebuilt[source+"@"+date] {
 				r = buildNow // the exact cubes of this day were just rebuilt: keep them in step
 			}
 			if !st.count(r) {
@@ -1752,8 +1801,13 @@ func (m *Manager) rebuildMissingDailies(ctx context.Context, spec CubeSpec, ym s
 			unresolved = append(unresolved, d) // not a daily date — cannot rebuild
 			continue
 		}
+		ds := m.listDaySource(ctx, spec.Source, day)
+		if ds.failed || ds.empty {
+			unresolved = append(unresolved, d) // not listed, or its source files are gone
+			continue
+		}
 		dest := m.cubeFileURI(spec, fmt.Sprintf("%s_%d", d.Date, fileNonce()))
-		entry, berr := BuildDay(m.db, m.withLayout(spec), m.sourceDayGlob(spec.Source, day), m.cfg.TimeCol, d.Date, dest)
+		entry, berr := BuildDay(m.db, m.withLayout(spec), ds.expr, m.cfg.TimeCol, d.Date, dest)
 		if berr != nil {
 			m.log.Warn().Str("cube", CubeID(spec)).Str("day", d.Date).Err(berr).
 				Msg("Rollup compaction: rebuild of missing daily from source failed (transient); leaving for retry")

@@ -55,10 +55,11 @@ type objectLister interface {
 
 // daySource is how a day build reads its source.
 type daySource struct {
-	sig   string // fingerprint of the listed files; "" when !ok
-	expr  string // read_parquet source expression (exact list, or the day glob when !ok); "" when empty
-	ok    bool   // listed cleanly: sig describes exactly what expr reads
-	empty bool   // listed cleanly and found no Parquet files: nothing to read
+	sig    string // fingerprint of the listed files; "" when !ok
+	expr   string // read_parquet source expression (exact list, or the day glob when !ok); "" when empty
+	ok     bool   // listed cleanly: sig describes exactly what expr reads
+	empty  bool   // listed cleanly and found no Parquet files: nothing to read
+	failed bool   // the listing errored: expr is the unverified day glob, do not build from it
 }
 
 // fingerprintHeader is what every fingerprint starts with: anything that changes
@@ -84,7 +85,8 @@ func (m *Manager) listDaySource(ctx context.Context, source string, day time.Tim
 	objs, err := l.ListObjects(ctx, prefix)
 	if err != nil {
 		m.log.Warn().Str("source", source).Str("day", day.Format("2006-01-02")).Err(err).
-			Msg("Rollup source fingerprint listing failed; rebuilding the day from its glob")
+			Msg("Rollup source fingerprint listing failed; leaving the day as it is until it lists")
+		fallback.failed = true
 		return fallback
 	}
 	var files []storage.ObjectInfo
@@ -155,6 +157,12 @@ const (
 // skipDay decides, at build time, whether cube cb leaves date alone given the
 // day's current listing.
 func (m *Manager) skipDay(cb *cubeBuild, date string, ds daySource, mode needMode) skipReason {
+	if ds.failed {
+		// The glob can hold a compaction's inputs next to its output, which would
+		// count those rows twice. Leave the day as it is (queries read a day
+		// without a cube from source); the next pass lists again.
+		return skipDeferred
+	}
 	if sourceUnchanged(cb, date, ds) {
 		return skipUnchanged
 	}

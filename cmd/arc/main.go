@@ -3940,6 +3940,7 @@ func main() {
 			ExcludeMeasurements: cfg.Rollup.ExcludeMeasurements,
 			MaxDimCard:          cfg.Rollup.MaxDimCardinality,
 			MaxPerDimCard:       cfg.Rollup.MaxPerDimCardinality,
+			MinDimQueries:       cfg.Rollup.MinDimQueries,
 			MaxDims:             cfg.Rollup.MaxDims,
 			MemLimit:            cfg.Rollup.MemoryLimit,
 			BuildThreads:        cfg.Rollup.BuildThreads,

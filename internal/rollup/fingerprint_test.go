@@ -274,14 +274,14 @@ func TestLegacyEntryRebuiltOnceThenSkipped(t *testing.T) {
 	}
 }
 
-// No fingerprint (listing error, or a backend without object listing) is never a
-// reason to skip: the day is rebuilt as before.
-func TestNoFingerprintRebuildsAsBefore(t *testing.T) {
+// A failed listing leaves the day's cube alone: its glob could hold a compaction's
+// inputs next to its output. The next pass that lists catches up.
+func TestFailedListingKeepsTheCube(t *testing.T) {
 	m, stg, _, dates := passFixture(t, 1)
 	pass(t, m, stg, dates)
 	stg.failList = true
-	if w := pass(t, m, stg, dates); w == 0 {
-		t.Error("with the listing failing, the pass must rebuild (old behaviour), not skip")
+	if w := pass(t, m, stg, dates); w != 0 {
+		t.Errorf("with the listing failing, the pass wrote %d manifests, want 0", w)
 	}
 }
 

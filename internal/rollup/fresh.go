@@ -88,9 +88,13 @@ func (m *Manager) freshDue() bool {
 // maybeFresh runs the fresh step when it is due. Call it only between build
 // units: never while a day's _rollup_day temp table is live.
 func (m *Manager) maybeFresh(ctx context.Context) {
-	if m.freshDue() {
-		m.runFresh(ctx, nil, false)
+	if !m.freshDue() {
+		return
 	}
+	if m.podCountsPending && !m.usageCountsReady(ctx) {
+		return // see tick: never plan before the usage counts were read once
+	}
+	m.runFresh(ctx, nil, false)
 }
 
 // runFresh builds, for every source, the FreshDays newest sealed days for the

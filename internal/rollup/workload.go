@@ -196,6 +196,13 @@ func (w *Workload) LoadBytes(b []byte) error {
 	return nil
 }
 
+// HasNamespace reports whether a per-pod file was merged under ns before.
+func (w *Workload) HasNamespace(ns string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.remote[ns] != nil
+}
+
 // MergeNamespaceBytes merges one per-pod workload file under ns, REPLACING any
 // previous merge of the same namespace. Per-pod files carry ABSOLUTE counters
 // (a pod's Bytes only grow within its lifetime), so replacement makes the

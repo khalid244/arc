@@ -39,6 +39,7 @@ type Config struct {
 
 	MaxDimCard    int // shared-dim cardinality cap (default 1024)
 	MaxPerDimCard int // per-dim-cube cardinality cap (default 50000)
+	MinDimQueries int // build a per-dim cube only for a column queried at least this often; 0 = every low-cardinality column
 	MaxDims       int // max per-dim cubes per table (default 16)
 
 	MemLimit       string // DuckDB memory_limit per build (default "2GB"; spills beyond)
