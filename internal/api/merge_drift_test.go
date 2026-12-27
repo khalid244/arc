@@ -4,14 +4,19 @@ package api
 
 import (
 	gosql "database/sql"
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/gofiber/fiber/v2"
+	"github.com/rs/zerolog"
 
 	"github.com/basekick-labs/arc/internal/rollup"
 )
@@ -152,20 +157,77 @@ func TestTailLimitWithAMissingColumn(t *testing.T) {
 	}
 }
 
+// A query answered cube-only from the start (its tail could not be planned, or
+// too many merges are stalled) keeps its label when its head patch lacks a
+// column of the cube.
+func TestCubeOnlyFromTheStartWithAMissingColumnIsLabelled(t *testing.T) {
+	for _, endpoint := range queryEndpoints {
+		for _, stalled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stalled=%v%s", stalled, endpoint), func(t *testing.T) {
+				f := &fakeTailRouter{served: stalled}
+				e := fakeTailEnv(t, f)
+				e.writeParquet("default/events/2026/06/01/00/part.parquet", fmt.Sprintf(noLevel, "2026-06-01", 0))
+				head := "read_parquet('" + filepath.Join(e.dataDir, "default/events/2026/06/01/00/part.parquet") + "')"
+				f.cubeOnly = "SELECT count(*)::BIGINT AS n FROM (SELECT level, region FROM " + head + ")"
+				if stalled {
+					f.merged = "SELECT error('a merge must not start')::BIGINT AS n"
+					e.h.tailAbandon = newTailAbandoner(zerolog.Nop(), 1, 4)
+					e.h.tailAbandon.n = 1
+				}
+				n, h := countOf(t, e, endpoint, tailQ, cubeOnlyHeaders)
+				if n != 60 || !strings.HasPrefix(h.Get(partialHeader), "tail-missing; from=") || h.Get("X-Arc-Drift-Fill") != "level" || h.Get("X-Arc-Rollup-Fallback") != "" {
+					t.Fatalf("n=%v partial=%q fill=%q fallback=%q, want 60, labelled, filled, not from source",
+						n, h.Get(partialHeader), h.Get("X-Arc-Drift-Fill"), h.Get("X-Arc-Rollup-Fallback"))
+				}
+			})
+		}
+	}
+}
+
 // A filled merge that fails in a way no other step handles takes the source
-// fallback, as every such query did before.
+// fallback, as every such query did before, whether or not the request accepts
+// a cube-only answer.
 func TestUnfillableMergeTakesTheSourceFallback(t *testing.T) {
 	for _, endpoint := range queryEndpoints {
-		t.Run(endpoint, func(t *testing.T) {
-			f := &fakeTailRouter{served: true}
-			e := fakeTailEnv(t, f)
-			writeHours(e, "events", "2026-06-02", []string{"00", "01"}, 60)
-			f.merged = "SELECT error('unexpected ' || coalesce(level, ''))::BIGINT AS n FROM read_parquet('" + filepath.Join(e.dataDir, "default/events/2026/06/02/00/part.parquet") + "')"
-			n, h := countOf(t, e, endpoint, tailQ, nil)
-			if n != 120 || h.Get("X-Arc-Rollup-Fallback") != "source" || h.Get("X-Arc-Drift-Fill") != "" {
-				t.Fatalf("n=%v fallback=%q fill=%q, want 120 from source", n, h.Get("X-Arc-Rollup-Fallback"), h.Get("X-Arc-Drift-Fill"))
-			}
-		})
+		for _, headers := range []map[string]string{nil, cubeOnlyHeaders} {
+			t.Run(fmt.Sprintf("%v%s", headers, endpoint), func(t *testing.T) {
+				f := &fakeTailRouter{served: true, cubeOnly: "SELECT 42::BIGINT AS n"}
+				e := fakeTailEnv(t, f)
+				writeHours(e, "events", "2026-06-02", []string{"00", "01"}, 60)
+				f.merged = "SELECT error('unexpected ' || coalesce(level, ''))::BIGINT AS n FROM read_parquet('" + filepath.Join(e.dataDir, "default/events/2026/06/02/00/part.parquet") + "')"
+				n, h := countOf(t, e, endpoint, tailQ, headers)
+				if n != 120 || h.Get("X-Arc-Rollup-Fallback") != "source" || h.Get("X-Arc-Drift-Fill") != "" || h.Get(partialHeader) != "" {
+					t.Fatalf("n=%v fallback=%q fill=%q partial=%q, want 120 from source", n, h.Get("X-Arc-Rollup-Fallback"), h.Get("X-Arc-Drift-Fill"), h.Get(partialHeader))
+				}
+			})
+		}
+	}
+}
+
+// Around midnight a short window holds no whole cube bucket: the merge is raw
+// files only, and the missing column is text, as in a source query.
+func TestMissingColumnIsTextWithoutACubeFile(t *testing.T) {
+	e := newDriftEnv(t)
+	e.writeParquet("default/events/2026/06/01/23/part.parquet", fmt.Sprintf(noLevel, "2026-06-01", 23))
+	const q = "SELECT level, count(*) AS n FROM events WHERE time >= '2026-06-01T23:30:00Z' AND time < '2026-06-02T00:30:00Z' GROUP BY 1"
+	body, _ := json.Marshal(QueryRequest{SQL: q})
+	req := httptest.NewRequest("POST", "/api/v1/query/arrow", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.app.Test(req, 60000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	r, err := ipc.NewReader(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Release()
+	if typ := r.Schema().Field(0).Type; typ.ID() != arrow.STRING {
+		t.Errorf("level is %v, want text", typ)
+	}
+	if resp.Header.Get("X-Arc-Rollup-Fallback") != "" || resp.Header.Get("X-Arc-Drift-Fill") != "level" {
+		t.Errorf("fallback=%q fill=%q, want the filled merge", resp.Header.Get("X-Arc-Rollup-Fallback"), resp.Header.Get("X-Arc-Drift-Fill"))
 	}
 }
 
@@ -175,6 +237,9 @@ func TestFillMergeSource(t *testing.T) {
 	want := "SELECT x FROM " + cube + " UNION ALL BY NAME SELECT x FROM (SELECT *, NULL AS \"x\", NULL AS \"a\"\"b\" FROM read_parquet('s3://b/d/t/2026/*.parquet')) _arc_drift_1"
 	if got := fillMergeSource(in, []string{"x", `a"b`}); got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
+	}
+	if got := fillMergeSource("SELECT x FROM read_parquet('s3://b/d/t/2026/*.parquet')", []string{"x"}); got != "SELECT x FROM (SELECT *, CAST(NULL AS VARCHAR) AS \"x\" FROM read_parquet('s3://b/d/t/2026/*.parquet')) _arc_drift_0" {
+		t.Fatalf("no cube file in the statement: %s", got)
 	}
 	if got := fillMergeSource("SELECT x FROM "+cube, []string{"x"}); got != "SELECT x FROM "+cube {
 		t.Fatalf("a cube read must stay as it is: %s", got)

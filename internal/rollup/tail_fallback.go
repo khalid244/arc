@@ -13,6 +13,9 @@ type TailPlan struct {
 	// Lo, Hi bound the window only the tail reads, which a CubeOnlySQL answer
 	// is missing.
 	Lo, Hi time.Time
+	// total is set by the caller of the planner when the statement around the
+	// planned part may add its rows up (a CTE base).
+	total bool
 }
 
 // withTail attaches a filled tail plan to d. A declined decision names its
@@ -77,5 +80,5 @@ func tailMayBeSkipped(overTime bool, lo, hi, tailLo time.Time) bool {
 	if overTime {
 		share = 2
 	}
-	return share*hi.Sub(tailLo) <= hi.Sub(lo)
+	return hi.Sub(tailLo) <= hi.Sub(lo)/share // the other way round overflows on an open-ended range
 }

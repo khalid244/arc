@@ -688,10 +688,10 @@ func (h *QueryHandler) executeQueryArrow(c *fiber.Ctx) error {
 	var conn *sql.Conn
 	var err error
 	runArrow := func(q string) error {
-		q = h.listAhead(ctx, q)
 		var run arrowRun
+		// The listing is part of the run, so a tail deadline covers it.
 		run, err = runTail(rollup, ctx, q, func(ctx context.Context) (arrowRun, error) {
-			r, cn, err := h.db.ArrowQueryContext(ctx, q)
+			r, cn, err := h.db.ArrowQueryContext(ctx, h.listAhead(ctx, q))
 			return arrowRun{reader: r, conn: cn}, err
 		}, arrowRun.release)
 		reader, conn = run.reader, run.conn

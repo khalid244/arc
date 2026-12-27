@@ -55,9 +55,9 @@ func executeArrowJSONQuery(
 	var err error
 
 	runArrow := func(q string) error {
-		q = h.listAhead(ctx, q)
 		var run arrowRun
 		run, err = runTail(rollupExecFrom(ctx), ctx, q, func(ctx context.Context) (arrowRun, error) {
+			q := h.listAhead(ctx, q) // part of the run, so a tail deadline covers it
 			if profileMode {
 				r, cn, p, err := h.db.ArrowQueryWithProfileContext(ctx, q)
 				return arrowRun{reader: r, conn: cn, profile: p}, err

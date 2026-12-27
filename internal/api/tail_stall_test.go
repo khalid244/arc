@@ -232,6 +232,31 @@ func TestTailFallbackDeadlineStalledStore(t *testing.T) {
 	}
 }
 
+// The deadline also covers the listing that runs ahead of the merge
+// (query.glob_prewarm_parallelism): with it the merge used to start its clock
+// only once every folder was listed.
+func TestTailFallbackDeadlineCoversTheListing(t *testing.T) {
+	for _, endpoint := range queryEndpoints {
+		t.Run(endpoint, func(t *testing.T) {
+			srv := &stallS3{stall: true}
+			e := newS3TailEnv(t, newStallS3(t, srv), httpTimeoutForStall(), 12, srv)
+			e.h.SetGlobPrewarm(8, 0)
+			r := stallTailRouter()
+			r.merged = "SELECT count(*)::BIGINT AS n FROM read_parquet(['s3://arc/default/events/2026/11/10/10/*.parquet', 's3://arc/default/events/2026/11/10/11/*.parquet', 's3://arc/default/events/2026/11/10/12/*.parquet', 's3://arc/default/events/2026/11/10/13/*.parquet'])"
+			e.h.SetRollupRouter(r)
+			start := time.Now()
+			res := postEndpoint(t, e, endpoint, tailQ, map[string]string{tailFallbackHeader: "cube-only", tailDeadlineHeader: "300"})
+			took := time.Since(start)
+			if bad := cubeOnlyAnswer(res); bad != "" {
+				t.Fatal(bad)
+			}
+			if limit := 300*time.Millisecond + tailAbandonGrace + 1500*time.Millisecond; took > limit {
+				t.Fatalf("answered after %v, want under %v: the deadline waited for the listing", took, limit)
+			}
+		})
+	}
+}
+
 // stallTailRouter is the fake router of the stalled-store tests: its merge
 // reads the stalled store, its cube-only answer is 42.
 func stallTailRouter() *fakeTailRouter {

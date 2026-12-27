@@ -54,6 +54,9 @@ func (r *Router) tryRewriteCTEBase(sql, headerDB string, record, bestEffort bool
 	if record && r.OnQuery != nil {
 		r.OnQuery(shape)
 	}
+	if tailPlan != nil {
+		tailPlan.total = true // the outer SQL may sum the buckets, which hides where they stop
+	}
 	out, cube, served, why := r.serveShapeTail(shape, bestEffort, tailPlan)
 	if tailPlan != nil && tailPlan.CubeOnlySQL != "" {
 		tailPlan.CubeOnlySQL = head + tailPlan.CubeOnlySQL + tail

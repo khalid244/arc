@@ -290,11 +290,17 @@ func (t *tailFallback) partialValue() string {
 	return "tail-missing; from=" + t.from.UTC().Format(time.RFC3339Nano) + "; to=" + t.to.UTC().Format(time.RFC3339Nano)
 }
 
-// setMerged replaces the merge's statement (fillMergeDrift), so the next run
-// is still the merge: the same deadline and failure handling. t may be nil.
-func (t *tailFallback) setMerged(sql string) {
-	if t != nil && t.mergedSQL != "" {
+// setFirst replaces the statement the query started with (fillMergeDrift), so
+// its next run is handled the same way: the merge keeps its deadline and its
+// cube-only answer, and a query answered cube-only from the start keeps its
+// label. t may be nil.
+func (t *tailFallback) setFirst(sql string) {
+	switch {
+	case t == nil:
+	case t.mergedSQL != "":
 		t.mergedSQL = sql
+	default:
+		t.cubeOnlySQL = sql
 	}
 }
 

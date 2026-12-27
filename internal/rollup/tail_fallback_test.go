@@ -69,16 +69,22 @@ func TestRouteTailPlansCubeOnlyAnswer(t *testing.T) {
 	}
 
 	// The CTE-base rewrite splices the cube-only answer the same way.
-	base := sprintfWhere(tailSel, "2026-06-01 00:00:00+00", "2026-06-03 00:00:00+00")
-	cte := "WITH base AS (" + base + ") SELECT region, sum(n) AS n FROM base GROUP BY 1"
-	d := f.r.RouteTail(cte, "")
+	cte := func(hi string) string {
+		return "WITH base AS (" + sprintfWhere(tailSel, "2026-06-01 00:00:00+00", hi) + ") SELECT region, sum(n) AS n FROM base GROUP BY 1"
+	}
+	// A quarter of this range is tail: a chart may miss it, but the outer query
+	// sums the buckets, so nobody would see that they stop early.
+	if d := f.r.RouteTail(cte("2026-06-03 00:00:00+00"), ""); !d.Served || d.Tail != nil {
+		t.Fatalf("CTE summed up, a quarter of it tail: served=%v tail=%+v, want no cube-only answer", d.Served, d.Tail)
+	}
+	d := f.r.RouteTail(cte("2026-06-02 18:00:00+00"), "") // a seventh
 	if !d.Served || d.Tail == nil || !strings.HasPrefix(d.Tail.CubeOnlySQL, "WITH base AS (") {
 		t.Fatalf("CTE: served=%v tail=%+v", d.Served, d.Tail)
 	}
 	sameRows(t, f, d.Tail.CubeOnlySQL, "WITH base AS ("+sprintfWhere(tailSel, "2026-06-01 00:00:00+00", "2026-06-02 12:00:00+00")+") SELECT region, sum(n) AS n FROM base GROUP BY 1")
 
 	// Route itself is unchanged: no tail plan.
-	if d := f.r.Route(base); d.Tail != nil {
+	if d := f.r.Route(cte("2026-06-02 18:00:00+00")); d.Tail != nil {
 		t.Fatal("Route must not plan a tail")
 	}
 }
@@ -160,6 +166,10 @@ func TestTailMayBeSkipped(t *testing.T) {
 		if got := tailMayBeSkipped(c.overTime, now.Add(-c.days*24*time.Hour), now, today.Add(-c.behind)); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+	// An open-ended range is nearly all tail; six times it no longer fits a Duration.
+	if end := time.Date(2099, 12, 31, 0, 0, 0, 0, time.UTC); tailMayBeSkipped(false, now.AddDate(0, 0, -1), end, today) || tailMayBeSkipped(true, now.AddDate(0, 0, -7), end, today) {
+		t.Error("a range that ends in 2099 is not covered by a cube-only answer")
 	}
 }
 

@@ -3456,30 +3456,56 @@ func driftFillQuery(sourceSQL string, firstErr error, ctxLive func() bool, run f
 //
 // It returns the statement and the error the caller goes on with. When the
 // filled merge fails in a way a merge can fail anyway (a deleted raw file, a
-// stale cube pointer, an emptied partition, the tail deadline), those are the
-// filled merge's, and the steps after this one handle them. After any other
-// failure they are the original ones, so the query takes the source fallback
-// it took before.
+// stale cube pointer, an emptied partition, a storage error or the deadline of
+// a tail-fallback query), those are the filled merge's, and the steps after
+// this one handle them. After any other failure they are the original ones, so
+// the query takes the source fallback it took before.
 func (h *QueryHandler) fillMergeDrift(c *fiber.Ctx, ctx context.Context, convertedSQL string, rollup *rollupExec, err error, run func(string) error, logPrefix string) (string, error) {
 	// transform is nil in rollup-only mode, which reads no source.
 	if _, isMiss := missingColumnFromError(err); !isMiss || rollup == nil || rollup.transform == nil || ctx.Err() != nil {
 		return convertedSQL, err
 	}
 	firstErr := err
-	filled, cols, err := runFilledMerge(ctx, convertedSQL, err, rollup.tail.setMerged, run)
+	filled, cols, err := runFilledMerge(ctx, convertedSQL, err, rollup.tail.setFirst, run)
 	switch {
 	case err == nil:
 		h.logger.Info().Strs("columns", cols).
 			Msg(logPrefix + ": rollup merge: column(s) missing from the raw files read as NULL")
 		c.Set("X-Arc-Drift-Fill", strings.Join(cols, ","))
 		return filled, nil
-	case rollup.tail.pending(), ctx.Err() != nil, missingRawSourceObject(err) != "", isStaleCubeFileError(err), isNoFilesFoundError(err):
+	case rollup.tail.pending() && (errors.Is(err, errTailDeadline) || !isStatementError(err)),
+		ctx.Err() != nil, missingRawSourceObject(err) != "", isStaleCubeFileError(err), isNoFilesFoundError(err):
 		return filled, err
 	}
 	h.logger.Warn().Err(err).Strs("columns", cols).
 		Msg(logPrefix + ": rollup merge failed with the missing column(s) read as NULL")
-	rollup.tail.setMerged(convertedSQL)
+	rollup.tail.setFirst(convertedSQL)
+	if rollup.tail != nil {
+		rollup.tail.failed = false
+	}
 	return convertedSQL, firstErr
+}
+
+// isStatementError reports a DuckDB error of the statement or its values, as
+// opposed to one of the files it reads: the same statement fails again however
+// healthy the storage is. A damaged Parquet file, or one whose column does not
+// convert, is such an error too, but names the file.
+func isStatementError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	for _, kind := range []string{"Binder Error", "Catalog Error", "Parser Error", "Not implemented Error"} {
+		if strings.Contains(s, kind) {
+			return true
+		}
+	}
+	for _, kind := range []string{"Conversion Error", "Invalid Input Error", "Out of Range Error"} {
+		if strings.Contains(s, kind) {
+			return !strings.Contains(s, ".parquet")
+		}
+	}
+	return false
 }
 
 // runFilledMerge runs a merge statement whose bind failed with err again, its
@@ -3514,14 +3540,19 @@ func runFilledMerge(ctx context.Context, base string, err error, before func(str
 // and leaves the cube's own files (under _arc/) alone. A raw branch whose files
 // do have the column keeps it: DuckDB resolves a name that occurs twice in a
 // subquery to the first one, the file's. The NULL is untyped so that UNION ALL
-// BY NAME gives the column the cube's type.
+// BY NAME gives the column the cube's type; a window without a whole cube
+// bucket reads no cube file, and there it is text, as in a source query.
 func fillMergeSource(sql string, cols []string) string {
 	if len(cols) == 0 {
 		return sql
 	}
+	null := "NULL"
+	if !strings.Contains(sql, "/_arc/") {
+		null = "CAST(NULL AS VARCHAR)"
+	}
 	var add strings.Builder
 	for _, c := range cols {
-		add.WriteString(`, NULL AS "`)
+		add.WriteString(", " + null + ` AS "`)
 		add.WriteString(strings.ReplaceAll(c, `"`, `""`))
 		add.WriteString(`"`)
 	}
